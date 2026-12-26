@@ -9,8 +9,8 @@ and detects turns on the board.
 The first boot erases the log area (LED blue for a few seconds).
 
 ## Record
-Press BOOT to start (LED green), hold it for 1 s to stop (LED off). It also stops at 1 MB (about 27 min).
-There are 3 slots. Nothing is overwritten: when all are full, the LED blinks red 3 times.
+Press BOOT to start (LED green), hold it for 1 s to stop (LED off). It also stops at 1.5 MB (about 41 min).
+There are 2 slots. Nothing is overwritten: when all are full, the LED blinks red 3 times.
 5 red blinks mean an IMU or flash fault.
 
 The LED flashes blue for 0.2 s when a turn is detected, about 2 s after the turn itself. The
@@ -28,7 +28,8 @@ Needs Python 3 and pyserial. Files go to `data/` as `.bin` (raw) and `.csv`.
     tools/download.py --erase    # fetch, then free the slots
     tools/download.py --list | --start | --stop
 
-CSV columns: `t_s, ax_g, ay_g, az_g, gx_dps, gy_dps, gz_dps, temp_c` (temperature inside the IMU).
+CSV columns: `t_s, ax_g, ay_g, az_g, gx_dps, gy_dps, gz_dps, temp_c` (temperature inside the
+IMU, logged once a minute and blank in between).
 
 ## View
 Needs matplotlib and numpy.

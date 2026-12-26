@@ -27,6 +27,7 @@ CHUNK = 4096
 FILE_HEADER = struct.Struct("<8sIHHHH6sHI")
 PAGE_HEADER = struct.Struct("<HBBHhII")
 PAGE_MAGIC = 0x4C50
+NO_TEMP = -32768  # temperature is only logged once a minute
 DEFAULT_OUT = Path(__file__).resolve().parent.parent / "data"
 
 
@@ -45,7 +46,9 @@ def parse_header(raw):
 
 
 def decode(raw):
-    """Return (header, rows, warnings). Row: t_s, ax, ay, az [g], gx, gy, gz [dps], temp_c."""
+    """Return (header, rows, warnings). Row: t_s, ax, ay, az [g], gx, gy, gz [dps], temp_c.
+
+    temp_c is blank except on the sample where it was measured."""
     hdr = parse_header(raw)
     pages, warnings = [], []
     for off in range(PAGE, len(raw) - PAGE + 1, PAGE):
@@ -76,7 +79,7 @@ def decode(raw):
             rows.append([round((t_us + k * period) / 1e6, 5),
                          *(round(x * ka, 5) for x in v[:3]),
                          *(round(x * kg, 3) for x in v[3:]),
-                         round(temp / 128 + 25, 2)])
+                         round(temp / 128 + 25, 2) if k == 0 and temp != NO_TEMP else ""])
     return hdr, rows, warnings
 
 

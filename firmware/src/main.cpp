@@ -1,7 +1,7 @@
 // Pool lap counter: 50 Hz IMU logger for the ESP32-C3-DevKit-RUST-1.
 //
 // Press BOOT to start a recording, hold it for 1 s to stop. The LED flashes blue when a turn
-// is detected. Each recording goes to its own 1 MB
+// is detected. Each recording goes to its own 1.5 MB
 // flash slot. tools/download.py fetches them over USB.
 //
 // Slots are erased ahead of time (at boot or by the ERASE command), never while
@@ -28,16 +28,18 @@ constexpr uint32_t DEBOUNCE_MS = 30;
 constexpr uint32_t STOP_HOLD_MS = 1000;
 constexpr uint32_t TURN_FLASH_MS = 200;
 constexpr uint32_t IMU_TIMEOUT_MS = 1000;
+constexpr uint32_t TEMP_PERIOD_US = 60 * 1000000;
 constexpr uint8_t LED_LEVEL = 24;        // 0-255
 
 // ---- Flash layout (keep in step with tools/download.py) ----
-constexpr uint32_t SLOT_SIZE = 1024 * 1024;
+constexpr uint32_t SLOT_SIZE = 1536 * 1024;  // about 41 min
 constexpr uint32_t PAGE_SIZE = 256;
 constexpr uint32_t PAGES_PER_SLOT = SLOT_SIZE / PAGE_SIZE;
 constexpr uint32_t ERASE_BLOCK = 64 * 1024;
-constexpr int MAX_SLOTS = 3;
+constexpr int MAX_SLOTS = 2;
 constexpr uint8_t SAMPLES_PER_PAGE = 20;
 constexpr uint16_t PAGE_MAGIC = 0x4C50;
+constexpr int16_t NO_TEMP = INT16_MIN;
 constexpr uint32_t READ_MAX = 4096;
 
 struct __attribute__((packed)) FileHeader {  // page 0 of a slot
@@ -49,12 +51,12 @@ struct __attribute__((packed)) FileHeader {  // page 0 of a slot
   uint32_t crc;
 };
 
-struct __attribute__((packed)) DataPage {  // pages 1..4095
+struct __attribute__((packed)) DataPage {  // pages 1..6143
   uint16_t magic;
   uint8_t count;
   uint8_t turns;    // turns detected so far (0xFF in files from older firmware)
   uint16_t seq;     // 1-based, equals the page number
-  int16_t tempRaw;  // degC = raw / 128 + 25
+  int16_t tempRaw;  // degC = raw / 128 + 25, once a minute, otherwise NO_TEMP
   uint32_t tUs;     // time of the first sample since recording start
   uint32_t crc;     // over the page without this field
   int16_t s[SAMPLES_PER_PAGE][6];  // ax ay az gx gy gz
@@ -70,7 +72,7 @@ static bool imuOk = false;
 
 static int recSlot = -1;  // -1 when idle
 static bool recSlow = false;
-static uint32_t recPage, recSamples, lastSampleMs;
+static uint32_t recPage, recSamples, lastSampleMs, nextTempUs;
 static int64_t recStartUs;
 static DataPage page;
 static uint8_t ioBuf[READ_MAX];
@@ -122,7 +124,7 @@ static void blinkRed(int n) {
 // ---- ICM-42670-P ----
 namespace imu {
 constexpr uint8_t ADDR = 0x68, WHO_AM_I_VALUE = 0x67;
-constexpr uint8_t SIGNAL_PATH_RESET = 0x02, TEMP_DATA1 = 0x09, PWR_MGMT0 = 0x1F,
+constexpr uint8_t SIGNAL_PATH_RESET = 0x02, TEMP_DATA1 = 0x09, ACCEL_DATA_X1 = 0x0B, PWR_MGMT0 = 0x1F,
                   GYRO_CONFIG0 = 0x20, ACCEL_CONFIG0 = 0x21, GYRO_CONFIG1 = 0x23,
                   ACCEL_CONFIG1 = 0x24, INT_STATUS_DRDY = 0x39, WHO_AM_I = 0x75;
 
@@ -159,14 +161,18 @@ static bool start() {
 static void stop() { write(PWR_MGMT0, 0x00); }
 
 // 1 = new sample, 0 = nothing yet, -1 = bus error
-static int poll(int16_t out[6], int16_t &temp) {
-  uint8_t st, b[14];
+static int poll(int16_t out[6]) {
+  uint8_t st, b[12];
   if (!read(INT_STATUS_DRDY, &st, 1)) return -1;
   if (!(st & 1)) return 0;
-  if (!read(TEMP_DATA1, b, sizeof b)) return -1;
-  temp = (int16_t)(b[0] << 8 | b[1]);
-  for (int i = 0; i < 6; i++) out[i] = (int16_t)(b[2 + 2 * i] << 8 | b[3 + 2 * i]);
+  if (!read(ACCEL_DATA_X1, b, sizeof b)) return -1;
+  for (int i = 0; i < 6; i++) out[i] = (int16_t)(b[2 * i] << 8 | b[2 * i + 1]);
   return 1;
+}
+
+static int16_t temperature() {
+  uint8_t b[2];
+  return read(TEMP_DATA1, b, 2) ? (int16_t)(b[0] << 8 | b[1]) : NO_TEMP;
 }
 }  // namespace imu
 
@@ -269,6 +275,7 @@ static const char *startRecording() {  // nullptr on success
   recSlot = slot;
   recPage = 1;
   recSamples = 0;
+  nextTempUs = 0;
   newPage();
   detector.reset();
   flashing = false;
@@ -300,8 +307,8 @@ static void recordStep() {
     flashing = false;
     led(0, LED_LEVEL, 0);
   }
-  int16_t v[6], temp;
-  int r = imu::poll(v, temp);
+  int16_t v[6];
+  int r = imu::poll(v);
   if (r <= 0) {
     if (millis() - lastSampleMs > IMU_TIMEOUT_MS) { imuOk = false; stopRecording(true); }
     return;
@@ -315,13 +322,17 @@ static void recordStep() {
   }
   if (page.count == 0) {
     page.tUs = tUs;
-    page.tempRaw = temp;
+    page.tempRaw = NO_TEMP;
+    if (tUs >= nextTempUs) {
+      page.tempRaw = imu::temperature();
+      nextTempUs += TEMP_PERIOD_US;
+    }
   }
   memcpy(page.s[page.count++], v, sizeof v);
   recSamples++;
   if (page.count == SAMPLES_PER_PAGE) {
     if (!flushPage()) stopRecording(true);
-    else if (recPage >= PAGES_PER_SLOT) stopRecording();  // 1 MB reached
+    else if (recPage >= PAGES_PER_SLOT) stopRecording();  // slot full
   }
 }
 
